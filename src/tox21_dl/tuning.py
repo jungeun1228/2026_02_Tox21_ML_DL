@@ -20,7 +20,7 @@ def suggest_hyperparameters(trial, search_space, fixed_config):
     depth = trial.suggest_categorical("hidden_depth", search_space["hidden_depth"]) # .suggest_categorical: 주어진 후보 중 하나를 선택하는 메서드
     width = trial.suggest_categorical("first_hidden_dim", search_space["first_hidden_dim"])
     dropout = trial.suggest_float("dropout", *search_space["dropout"])
-    weight_decay = trial.suggest_float("weight_decay", *search_space["weight_decay"], log=True)
+    weight_decay = trial.suggest_float("weight_decay", *search_space["weight_decay"], log=True) # 모델의 weight(가중치)가 너무 커지지 않게 억제하는 규제(regularization) - 모델이 train 데이터에 과하게 맞춤(overfitting) → weight 값이 점점 커짐; 이런 모델은: train 성능 ↑ / val/test 성능 ↓ -> weight decay: "weight를 너무 크게 만들지 마라"
     lr = trial.suggest_float("lr", *search_space["lr"], log=True)
     batch_size = trial.suggest_categorical("batch_size", search_space["batch_size"])
     pos_weight_cap = trial.suggest_categorical("pos_weight_cap", search_space["pos_weight_cap"])

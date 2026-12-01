@@ -153,3 +153,70 @@ def load_scaffold_holdout_split(valid_df, X_df, split_csv, *, verify_scaffolds=T
     if not set(train_df.scaffold).isdisjoint(test_df.scaffold):
         raise ValueError("Scaffold overlap between development and holdout.")
     return train_df, test_df, X_df.iloc[tr].copy(), X_df.iloc[te].copy()
+
+def make_endpoint_cv_folds(train_df, target_cols, *, n_splits=5, random_state):
+    """Build endpoint-specific StratifiedGroupKFold splits on development only.
+
+    Return (folds_by_target, diagnostics_df). Each fold is a pair of positional
+    indices into the ORIGINAL train_df, not into the label-filtered subset.
+    Invalid single-class folds are reported, not silently skipped or replaced.
+    """
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    if not train_df.index.is_unique:
+        raise ValueError("Development row indices must be unique.")
+    if train_df["scaffold"].isna().any():
+        raise ValueError("Missing scaffold IDs in development data.")
+    target_cols = list(target_cols)
+    if not target_cols or len(set(target_cols)) != len(target_cols):
+        raise ValueError("Provide nonempty, unique endpoint names.")
+
+    folds_by_target = {}
+    rows = []
+    for target in target_cols:
+        mask = train_df[target].notna().to_numpy()
+        positions = np.flatnonzero(mask)
+        task = train_df.iloc[positions]
+        if not task[target].isin([0, 1]).all():
+            raise ValueError(f"{target}: labels must be binary or missing.")
+        y = task[target].to_numpy(dtype=int)
+        groups = task["scaffold"].to_numpy()
+        if np.unique(y).size != 2 or task["scaffold"].nunique() < n_splits:
+            raise ValueError(f"{target}: insufficient classes or scaffold groups for CV.")
+
+        sgkf = StratifiedGroupKFold(
+            n_splits=n_splits, shuffle=True, random_state=random_state
+        )
+        folds = []
+        # SGKF uses labels and groups, not feature values.
+        for fold, (tr, va) in enumerate(
+            sgkf.split(np.zeros((len(y), 1)), y, groups=groups), start=1
+        ):
+            tr_idx, va_idx = positions[tr], positions[va]
+            overlap = len(set(groups[tr]) & set(groups[va]))
+            tr_pos, va_pos = int(y[tr].sum()), int(y[va].sum())
+            tr_neg, va_neg = len(tr) - tr_pos, len(va) - va_pos
+            if overlap or np.intersect1d(tr_idx, va_idx).size:
+                raise ValueError(f"{target}, fold {fold}: overlapping partitions.")
+            rows.append({
+                "target": target,
+                "fold": fold,
+                "train_n": len(tr),
+                "val_n": len(va),
+                "train_positive": tr_pos,
+                "train_negative": tr_neg,
+                "val_positive": va_pos,
+                "val_negative": va_neg,
+                "train_positive_ratio": tr_pos / len(tr) if len(tr) else np.nan,
+                "val_positive_ratio": va_pos / len(va) if len(va) else np.nan,
+                "train_scaffolds": len(set(groups[tr])),
+                "val_scaffolds": len(set(groups[va])),
+                "scaffold_overlap": overlap,
+                "roc_auc_valid": bool(min(tr_pos, tr_neg, va_pos, va_neg) > 0),
+            })
+            folds.append((tr_idx, va_idx))
+        if not np.array_equal(np.sort(np.concatenate([va for _, va in folds])), positions):
+            raise ValueError(f"{target}: validation folds do not cover labeled rows exactly once.")
+        folds_by_target[target] = tuple(folds)
+
+    return folds_by_target, pd.DataFrame(rows)

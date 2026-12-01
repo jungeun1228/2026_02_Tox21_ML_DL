@@ -1,187 +1,110 @@
-"""Baseline multi-endpoint model experiments for the Tox21 project.
+"""Shared scaffold cross-validation for Tox21 traditional ML.
 
-These functions retain the original notebook's random split, model fitting,
-scoring, and return signatures, and use a molecule-count-based greedy scaffold split. Pass the seed explicitly from
-the notebook (e.g. ``random_state=SEED``). The caller should pass data from
-the outer **training** partition, not the reserved hold-out test set.
+Baseline and HPO use the same endpoint-specific folds and scoring logic.
+This module deliberately accepts development data only. Final holdout
+training and evaluation belong in evaluation.py.
 """
+
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
-from rdkit import Chem
-from rdkit.Chem.Scaffolds import MurckoScaffold
-from sklearn.base import clone
 from sklearn.metrics import average_precision_score, roc_auc_score
-from sklearn.model_selection import train_test_split
 
-from .splitting import greedy_scaffold_indices
+from .models import make_model
 
 
-def run_multitarget_random_split(
-    valid_df, X_all, target_cols, base_model, *, random_state
+def evaluate_endpoint_cv(
+    train_df,
+    X_train_all,
+    target,
+    folds,
+    model_name,
+    *,
+    params=None,
+    random_state,
+    n_jobs=2,
 ):
-    """Run a stratified random 80/20 split separately for each endpoint.
+    """Train a fresh model per fold and return one metric row per fold.
 
-    Parameters
-    ----------
-    valid_df : pandas.DataFrame
-        Rows must be in exactly the same order as those in X_all.
-    X_all : numpy.ndarray or pandas.DataFrame or compatible feature matrix
-        Feature matrix aligned positionally with valid_df.
-    target_cols : list-like
-        Endpoint columns in valid_df.
-    base_model : sklearn-compatible classifier
-        Must implement ``fit`` and ``predict_proba``.
-    random_state : int
-        Explicit random seed supplied by the calling notebook.
-
-    Returns
-    -------
-    results_df : pandas.DataFrame
-    models : dict
-        Fitted model per endpoint.
+    folds: sequence of (training, validation) positional index pairs into
+    the original development DataFrame, as returned by make_endpoint_cv_folds.
+    Missing labels are excluded when generating folds. Invalid folds raise
+    rather than reducing the number of folds used to compare configurations.
     """
-    results = []
-    models = {}
+    if not train_df.index.is_unique or not X_train_all.index.equals(train_df.index):
+        raise ValueError("Development features and labels must have identical, unique indices.")
+    if not train_df[target].dropna().isin([0, 1]).all():
+        raise ValueError(f"{target}: labels must be binary or missing.")
+    if train_df["scaffold"].isna().any():
+        raise ValueError("Missing scaffold IDs in development data.")
 
-    for target in target_cols:
-        mask = valid_df[target].notna()
-        X_task = X_all[mask.values]
-        y_task = valid_df.loc[mask, target].astype(int).values
+    folds = tuple(folds)
+    labeled = np.flatnonzero(train_df[target].notna().to_numpy())
+    if len(folds) < 2 or not np.array_equal(
+        np.sort(np.concatenate([va for _, va in folds])), labeled
+    ):
+        raise ValueError(f"{target}: invalid validation coverage.")
+    # Validate all folds before starting any model fitting.
+    for fold, (tr, va) in enumerate(folds, start=1):
+        expected_tr = np.setdiff1d(labeled, va)
+        if not np.array_equal(np.sort(tr), expected_tr):
+            raise ValueError(f"{target}, fold {fold}: invalid training partition.")
+        if not set(train_df.iloc[tr]["scaffold"]).isdisjoint(train_df.iloc[va]["scaffold"]):
+            raise ValueError(f"{target}, fold {fold}: scaffold overlap.")
+        for idx in (tr, va):
+            if train_df.iloc[idx][target].nunique() != 2:
+                raise ValueError(f"{target}, fold {fold}: ROC-AUC requires both classes.")
 
-        if len(np.unique(y_task)) < 2:
-            print(f"SKIP: {target} (only one class)")
-            continue
+    rows = []
+    for fold, (tr_idx, va_idx) in enumerate(folds, start=1):
+        X_tr, X_val = X_train_all.iloc[tr_idx], X_train_all.iloc[va_idx]
+        y_tr = train_df.iloc[tr_idx][target].astype(int).to_numpy()
+        y_val = train_df.iloc[va_idx][target].astype(int).to_numpy()
 
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_task,
-            y_task,
-            test_size=0.2,
-            random_state=random_state,
-            stratify=y_task,
+        model = make_model( # 매 fold마다 fresh model 생성, LR의 scaler도 매번 해당 training fold에서만 fit되므로 data leakage를 방지
+            model_name, params=params, random_state=random_state, n_jobs=n_jobs
         )
+        start = perf_counter()
+        model.fit(X_tr, y_tr)
+        fit_seconds = perf_counter() - start    # 시간 측정
+        start = perf_counter()
+        y_prob = model.predict_proba(X_val)[:, 1]
+        roc_auc = roc_auc_score(y_val, y_prob)
+        ap = average_precision_score(y_val, y_prob)
+        score_seconds = perf_counter() - start
+        rows.append({
+            "model": model_name,
+            "target": target,
+            "fold": fold,
+            "train_n": len(y_tr),
+            "val_n": len(y_val),
+            "roc_auc": roc_auc,
+            "ap": ap,
+            "fit_seconds": fit_seconds,
+            "score_seconds": score_seconds,
+        })
 
-        model = clone(base_model)
-        model.fit(X_train, y_train)
-        y_prob = model.predict_proba(X_test)[:, 1]
-
-        results.append(
-            {
-                "target": target,
-                "n_samples": len(y_task),
-                "positive_ratio": y_task.mean(),
-                "roc_auc": roc_auc_score(y_test, y_prob),
-                "pr_auc": average_precision_score(y_test, y_prob),
-            }
-        )
-        models[target] = model
-
-    return pd.DataFrame(results), models
-
-
-def make_scaffold(smiles):
-    """Compute a Bemis-Murcko scaffold from one SMILES (original behavior)."""
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-    return MurckoScaffold.MurckoScaffoldSmiles(mol=mol)
+    return pd.DataFrame(rows)
 
 
-def run_multitarget_scaffold_split(
-    valid_df, X_all, target_cols, base_model, *, random_state
-):
-    """Run one shared scaffold-group split targeting 80/20 by molecule count.
+def summarize_cv_scores(fold_results_df):
+    """Summarize folds for one configuration per (model, endpoint).
 
-    Results and prediction columns follow the notebook's original format.
-    The split is made only within the supplied dataset; use ``train_df``
-    from the outer hold-out split for baseline experiments.
-
-    Returns
-    -------
-    results_df : pandas.DataFrame
-    predictions_df : pandas.DataFrame
-    models : dict
+    Each fold receives equal weight, as in the original RF tuner.
+    Standard deviations use ddof=1 (pandas default).
     """
-    results = []
-    prediction_rows = []
-    models = {}
-
-    valid_df = valid_df.copy()
-    valid_df["scaffold"] = valid_df["canonical_smiles"].apply(make_scaffold)
-
-    global_train_idx, global_test_idx = greedy_scaffold_indices(
-        valid_df["scaffold"],
-        test_size=0.2,
-        random_state=random_state,
-    )
-
-    global_train_index = valid_df.index[global_train_idx]
-    global_test_index = valid_df.index[global_test_idx]
-
-    for target in target_cols:
-        mask = valid_df[target].notna()
-        task_df = valid_df.loc[mask].copy()
-        y_task = task_df[target].astype(int).values
-
-        if len(np.unique(y_task)) < 2:
-            print(f"SKIP: {target} (only one class)")
-            continue
-
-        task_train_mask = task_df.index.isin(global_train_index)
-        task_test_mask = task_df.index.isin(global_test_index)
-
-        if task_train_mask.sum() == 0 or task_test_mask.sum() == 0:
-            print(f"SKIP: {target} (empty train/test after scaffold split)")
-            continue
-
-        X_task = X_all[mask.values]
-        X_train = X_task[task_train_mask]
-        X_test = X_task[task_test_mask]
-        y_train = y_task[task_train_mask]
-        y_test = y_task[task_test_mask]
-
-        test_indices = task_df.index[task_test_mask]
-
-        if len(np.unique(y_train)) < 2 or len(np.unique(y_test)) < 2:
-            print(f"SKIP: {target} (train/test has only one class)")
-            continue
-
-        model = clone(base_model)
-        model.fit(X_train, y_train)
-        y_prob = model.predict_proba(X_test)[:, 1]
-
-        results.append(
-            {
-                "target": target,
-                "n_samples": len(y_task),
-                "train_n": len(y_train),
-                "test_n": len(y_test),
-                "positive_ratio": y_task.mean(),
-                "roc_auc": roc_auc_score(y_test, y_prob),
-                "pr_auc": average_precision_score(y_test, y_prob),
-            }
+    if fold_results_df.empty or fold_results_df.duplicated(["model", "target", "fold"]).any():
+        raise ValueError("Expected one result per model, endpoint and fold.")
+    return (
+        fold_results_df.groupby(["model", "target"], sort=False, as_index=False)
+        .agg(
+            n_folds=("fold", "size"),
+            cv_roc_auc_mean=("roc_auc", "mean"),
+            cv_roc_auc_std=("roc_auc", "std"),
+            cv_ap_mean=("ap", "mean"),
+            cv_ap_std=("ap", "std"),
+            fit_seconds_total=("fit_seconds", "sum"),
+            score_seconds_total=("score_seconds", "sum"),
         )
-
-        pred_df = pd.DataFrame(
-            {
-                "target": target,
-                "row_index": test_indices,
-                "y_true": y_test,
-                "y_prob": y_prob,
-            }
-        )
-        pred_df["canonical_smiles"] = task_df.loc[
-            test_indices, "canonical_smiles"
-        ].values
-        pred_df["scaffold"] = task_df.loc[test_indices, "scaffold"].values
-        prediction_rows.append(pred_df)
-
-        models[target] = model
-
-    results_df = pd.DataFrame(results)
-    predictions_df = (
-        pd.concat(prediction_rows, ignore_index=True)
-        if prediction_rows
-        else pd.DataFrame()
     )
-    return results_df, predictions_df, models
